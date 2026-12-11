@@ -32,9 +32,9 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY rust-toolchain.toml .
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --profile minimal --default-toolchain none \
-    && rustup toolchain install \
+COPY --from=rust:1.96.0-slim-trixie@sha256:c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28 /usr/local/rustup /usr/local/rustup
+COPY --from=rust:1.96.0-slim-trixie@sha256:c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28 /usr/local/cargo /usr/local/cargo
+RUN rustup toolchain install --no-self-update \
     && rustup component add clippy
 
 RUN cargo install cargo-pgrx --version 0.19.1 --locked \
