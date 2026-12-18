@@ -17,6 +17,8 @@
 #[allow(unused_imports)]
 use crate::am::amhandler;
 use pgrx::{extension_sql, pg_extern, pg_sys};
+use std::cell::RefCell;
+use std::rc::Rc;
 use tinql::runtime::{
     Query, SimplificationProfile, evaluate, lower::lower_with_profile, simplify,
     subtokenize::sub_tokenize, tokenize_doc,
@@ -124,24 +126,46 @@ fn parse_searches_with<T: Tokenizer>(
     )
 }
 
-fn evaluate_text(document: &str, query_text: &str) -> Result<bool, String> {
-    let (config, query_text) = crate::analysis::split_tag(query_text);
-    match config {
-        Some(config) => {
-            let pipeline = crate::analysis::pipeline_for(config)?;
-            evaluate_with(&pipeline, document, query_text)
-        }
-        None => evaluate_with(default_pipeline(), document, query_text),
-    }
+const QUERY_CACHE_SIZE: usize = 16;
+
+thread_local! {
+    static QUERIES: RefCell<Vec<(String, Rc<Query>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn evaluate_with(
-    pipeline: &tokenizer::CompiledTokenizerPipeline,
-    document: &str,
-    query_text: &str,
-) -> Result<bool, String> {
-    let query = parse_search(query_text, pipeline)?;
-    let document = tokenize_doc(document, pipeline);
+/// Parses the search text of a `==>` call, reusing earlier results: a scan
+/// evaluates the same text for every row, and lowering a wildcard or regex
+/// builds an automaton. The full text, analysis tag included, is the key
+/// because the tag alone selects the pipeline. Errors are not cached.
+fn query_for(full_text: &str) -> Result<Rc<Query>, String> {
+    if let Some(query) = QUERIES.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|(text, _)| text == full_text)
+            .map(|(_, query)| Rc::clone(query))
+    }) {
+        return Ok(query);
+    }
+    let (config, query_text) = crate::analysis::split_tag(full_text);
+    let query = Rc::new(match config {
+        Some(config) => parse_search(query_text, &*crate::analysis::pipeline_for(config)?)?,
+        None => parse_search(query_text, default_pipeline())?,
+    });
+    QUERIES.with_borrow_mut(|cache| {
+        if cache.len() >= QUERY_CACHE_SIZE {
+            cache.remove(0);
+        }
+        cache.push((full_text.to_owned(), Rc::clone(&query)));
+    });
+    Ok(query)
+}
+
+fn evaluate_text(document: &str, query_text: &str) -> Result<bool, String> {
+    let query = query_for(query_text)?;
+    let (config, _) = crate::analysis::split_tag(query_text);
+    let document = match config {
+        Some(config) => tokenize_doc(document, &*crate::analysis::pipeline_for(config)?),
+        None => tokenize_doc(document, default_pipeline()),
+    };
     evaluate(&query, &document)
         .map(|result| result.matched)
         .map_err(|e| e.to_string())
