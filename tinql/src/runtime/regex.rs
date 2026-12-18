@@ -15,7 +15,7 @@
 //
 // The full license text is available in LICENSE.
 use regex_automata::meta::Regex as MetaRegex;
-use regex_syntax::hir::Hir;
+use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -66,21 +66,44 @@ impl CompiledRegex {
     /// to a byte-prefix test, so callers can range-scan instead of
     /// predicate-filtering. Any other shape returns `None`.
     pub fn pure_prefix(&self) -> Option<String> {
-        let body = self.source.strip_suffix(".*")?;
-        let mut prefix = String::with_capacity(body.len());
-        let mut chars = body.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => prefix.push(chars.next()?),
-                // A bare metacharacter means the body is not a plain literal.
-                '.' | '*' | '?' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
-                    return None;
-                }
-                _ => prefix.push(c),
-            }
+        let HirKind::Concat(parts) = self.hir.kind() else {
+            return None;
+        };
+        let [start, literal, rest, end] = parts.as_slice() else {
+            return None;
+        };
+        let (HirKind::Look(Look::Start), HirKind::Literal(literal)) =
+            (start.kind(), literal.kind())
+        else {
+            return None;
+        };
+        let HirKind::Repetition(Repetition {
+            min: 0,
+            max: None,
+            sub,
+            ..
+        }) = rest.kind()
+        else {
+            return None;
+        };
+        if !matches!(end.kind(), HirKind::Look(Look::End)) || !is_any_char(sub) {
+            return None;
         }
-        (!prefix.is_empty()).then_some(prefix)
+        String::from_utf8(literal.0.to_vec()).ok()
     }
+}
+
+fn is_any_char(hir: &Hir) -> bool {
+    let HirKind::Class(Class::Unicode(class)) = hir.kind() else {
+        return false;
+    };
+    let ranges = class.ranges();
+    matches!(ranges, [r] if r.start() == '\0' && r.end() == char::MAX)
+        || matches!(
+            ranges,
+            [a, b] if a.start() == '\0' && a.end() == '\u{9}'
+                && b.start() == '\u{B}' && b.end() == char::MAX
+        )
 }
 
 impl RegexError {
