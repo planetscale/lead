@@ -340,7 +340,7 @@ unsafe fn heap_tuple_struct<T>(tuple: pg_sys::HeapTuple) -> *mut T {
 unsafe fn descendants(relid: pg_sys::Oid) -> Vec<pg_sys::Oid> {
     let has_children = unsafe {
         let class = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::RELOID as i32,
+            pg_sys::SysCacheIdentifier::RELOID as _,
             pg_sys::Datum::from(relid),
         );
         if class.is_null() {

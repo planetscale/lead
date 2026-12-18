@@ -1243,7 +1243,7 @@ unsafe extern "C-unwind" fn collect_scoring_calls(
 unsafe fn expanded_arguments(function: &pg_sys::FuncExpr) -> *mut pg_sys::List {
     unsafe {
         let tuple = pg_sys::SearchSysCache1(
-            pg_sys::SysCacheIdentifier::PROCOID as i32,
+            pg_sys::SysCacheIdentifier::PROCOID as _,
             pg_sys::Datum::from(function.funcid),
         );
         if tuple.is_null() {

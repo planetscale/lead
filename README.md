@@ -30,7 +30,7 @@ The `Dockerfile` builds an image of the official Postgres image plus Lead. It is
 docker build --build-arg PG_MAJOR=18 -t lead:pg18 .
 ```
 
-`PG_MAJOR` can be 17 or 18. To build for both architectures, use buildx:
+`PG_MAJOR` can be 17, 18, or 19. To build for both architectures, use buildx:
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 --build-arg PG_MAJOR=18 -t lead:pg18 .
@@ -44,11 +44,11 @@ psql postgresql://postgres:secret@localhost:5432/postgres
 docker exec -it lead psql -U postgres
 ```
 
-Prebuilt images for amd64 and arm64 are on Docker Hub as `planetscale/lead:pg17` and `planetscale/lead:pg18` (also `latest`), and as `planetscale/lead:<version>-pg<N>`. Each push to `main` also publishes `planetscale/lead:<commit>-pg<N>`, where `<commit>` is the first 12 characters of the commit hash, so you can pin an exact build.
+Prebuilt images for amd64 and arm64 are on Docker Hub as `planetscale/lead:pg17`, `planetscale/lead:pg18` (also `latest`), and `planetscale/lead:pg19`, and as `planetscale/lead:<version>-pg<N>`. Each push to `main` also publishes `planetscale/lead:<commit>-pg<N>`, where `<commit>` is the first 12 characters of the commit hash, so you can pin an exact build.
 
 ## Compatibility boundary
 
-Lead provides the `tin` access method, the `==>` operator, TINQL parsing, tokenizer and index reloptions (including the Snowball `stemmer` option), and the scoring functions `tin.score`, `tin.full_score`, `tin.max_score`, and `tin.score_inspect`, plus explicit and implicitly bound `tin.highlight` and `tin.highlight_ansi`. Postgres 17 and 18 are build targets. Search results are exact because the access method returns whole-page candidates and Postgres evaluates `==>` against each visible heap tuple, including expression and partial-index rechecks.
+Lead provides the `tin` access method, the `==>` operator, TINQL parsing, tokenizer and index reloptions (including the Snowball `stemmer` option), and the scoring functions `tin.score`, `tin.full_score`, `tin.max_score`, and `tin.score_inspect`, plus explicit and implicitly bound `tin.highlight` and `tin.highlight_ansi`. Postgres 17, 18, and 19 are build targets. Search results are exact because the access method returns whole-page candidates and Postgres evaluates `==>` against each visible heap tuple, including expression and partial-index rechecks.
 
 The planner binds each `==>` and each `tin.highlight` or `tin.highlight_ansi` call to the analysis of the tin index that covers its column, so a stemmed index matches and highlights inflected words in queries over that column, including joins, partitions, and cached plans. That includes `body ==> ANY(...)`, whose array elements are bound to the index analysis too; `tin.highlight` marks only the implicit queries of plain `==>` quals, as TIN does, though an `ANY(...)` search binds the analysis of an explicit `query`. `tin.tokenize`, `tin.ql_parse`, `tin.highlight`, and `tin.highlight_ansi` take a trailing `stemmer` argument as in TIN 1.0.4; their 1.0.3 signatures remain as `tin.tokenize_v1_0_3`, `tin.ql_parse_v1_0_3`, `tin.highlight_v1_0_3`, and `tin.highlight_ansi_v1_0_3`. As in TIN, changing `stemmer` on an existing index requires `REINDEX`.
 
