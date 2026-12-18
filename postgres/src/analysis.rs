@@ -326,6 +326,16 @@ unsafe fn collect(root: *mut pg_sys::PlannerInfo, operand: *mut pg_sys::Node, le
     }
 }
 
+/// The fixed-width catalog row stored after a heap tuple's header.  This is
+/// `GETSTRUCT`, which pgrx exposes as a function on 18 and later and as a
+/// macro before that.
+unsafe fn heap_tuple_struct<T>(tuple: pg_sys::HeapTuple) -> *mut T {
+    unsafe {
+        let data = (*tuple).t_data;
+        data.cast::<u8>().add(usize::from((*data).t_hoff)).cast()
+    }
+}
+
 /// The relation and, for inheritance trees, every descendant that stores rows.
 unsafe fn descendants(relid: pg_sys::Oid) -> Vec<pg_sys::Oid> {
     let has_children = unsafe {
@@ -336,7 +346,7 @@ unsafe fn descendants(relid: pg_sys::Oid) -> Vec<pg_sys::Oid> {
         if class.is_null() {
             return vec![relid];
         }
-        let form = pg_sys::GETSTRUCT(class).cast::<pg_sys::FormData_pg_class>();
+        let form = heap_tuple_struct::<pg_sys::FormData_pg_class>(class);
         let flag = (*form).relhassubclass;
         pg_sys::ReleaseSysCache(class);
         flag

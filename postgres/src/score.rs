@@ -321,7 +321,7 @@ fn build_corpus(
     if key.mode.is_max() {
         for (row, documents) in rows.iter().enumerate() {
             if row.is_multiple_of(10) {
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
             }
             let scores = corpus.group_scores(documents);
             let complete = key.groups.iter().enumerate().all(|(position, group)| {
@@ -516,7 +516,7 @@ fn tokenize_documents<'a>(
         .enumerate()
         .map(|(row, document)| {
             if row.is_multiple_of(10) {
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
             }
             tokenize(tokenizer, document)
         })

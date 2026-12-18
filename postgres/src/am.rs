@@ -172,7 +172,7 @@ unsafe extern "C-unwind" fn amgetbitmap(
     // Lossy pages make PostgreSQL check every visible tuple against the
     // original query, including partial-index predicates and expressions.
     for block in 0..heap_blocks {
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         unsafe { pg_sys::tbm_add_page(bitmap, block) };
     }
     // Like BRIN, estimate ten tuples per page for scan statistics only.

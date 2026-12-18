@@ -32,12 +32,12 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY rust-toolchain.toml .
-COPY --from=rust:1.96.0-slim-trixie@sha256:c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28 /usr/local/rustup /usr/local/rustup
-COPY --from=rust:1.96.0-slim-trixie@sha256:c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28 /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 /usr/local/rustup /usr/local/rustup
+COPY --from=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 /usr/local/cargo /usr/local/cargo
 RUN rustup toolchain install --no-self-update \
     && rustup component add clippy
 
-RUN cargo install cargo-pgrx --version 0.19.1 --locked \
+RUN cargo install cargo-pgrx --version 0.20.1 --locked \
     && cargo pgrx init --pg${PG_MAJOR}=${PG_CONFIG} \
     && rm -rf "$CARGO_HOME/registry" \
     && chmod -R a+rwX "$CARGO_HOME" "$PGRX_HOME" \

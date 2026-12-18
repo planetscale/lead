@@ -8,7 +8,7 @@ It is intentionally unsuitable for production workloads. Every index scan return
 
 ## Build
 
-[Install `cargo-pgrx`](https://github.com/pgcentralfoundation/pgrx/blob/develop/cargo-pgrx/README.md) version 0.19.1 exactly and initialize it for the Postgres major versions you need, then build or package with one version feature:
+[Install `cargo-pgrx`](https://github.com/pgcentralfoundation/pgrx/blob/develop/cargo-pgrx/README.md) version 0.20.1 exactly and initialize it for the Postgres major versions you need, then build or package with one version feature:
 
 ```sh
 cargo pgrx package --package tin --no-default-features --features pg18
