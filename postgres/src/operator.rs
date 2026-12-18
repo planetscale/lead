@@ -124,32 +124,46 @@ fn parse_searches_with<T: Tokenizer>(
     )
 }
 
-fn evaluate_text(document: &str, query_text: &str) -> Result<bool, String> {
-    let (config, query_text) = crate::analysis::split_tag(query_text);
+/// Parses the search text of a `==>` call. The full text, analysis tag
+/// included, is what a call site keys its query on, because the tag alone
+/// selects the pipeline.
+fn parse_full_text(full_text: &str) -> Result<Query, String> {
+    let (config, query_text) = crate::analysis::split_tag(full_text);
     match config {
-        Some(config) => {
-            let pipeline = crate::analysis::pipeline_for(config)?;
-            evaluate_with(&pipeline, document, query_text)
-        }
-        None => evaluate_with(default_pipeline(), document, query_text),
+        Some(config) => parse_search(query_text, &*crate::analysis::pipeline_for(config)?),
+        None => parse_search(query_text, default_pipeline()),
     }
 }
 
-fn evaluate_with(
-    pipeline: &tokenizer::CompiledTokenizerPipeline,
-    document: &str,
-    query_text: &str,
-) -> Result<bool, String> {
-    let query = parse_search(query_text, pipeline)?;
-    let document = tokenize_doc(document, pipeline);
-    evaluate(&query, &document)
+fn evaluate_with(document: &str, query_text: &str, query: &Query) -> Result<bool, String> {
+    let (config, _) = crate::analysis::split_tag(query_text);
+    let document = match config {
+        Some(config) => tokenize_doc(document, &*crate::analysis::pipeline_for(config)?),
+        None => tokenize_doc(document, default_pipeline()),
+    };
+    evaluate(query, &document)
         .map(|result| result.matched)
         .map_err(|e| e.to_string())
 }
 
+fn evaluate_text(document: &str, query_text: &str) -> Result<bool, String> {
+    evaluate_with(document, query_text, &parse_full_text(query_text)?)
+}
+
 #[pg_extern(immutable, parallel_safe)]
-pub fn tin_text_cmpfunc(document: &str, query: &str) -> bool {
-    evaluate_text(document, query).unwrap_or_else(|error| invalid_search(error))
+pub fn tin_text_cmpfunc(document: &str, query: &str, fcinfo: pg_sys::FunctionCallInfo) -> bool {
+    // SAFETY: Postgres passes the live call, and `tin_text_cmpfunc` keeps
+    // nothing else in its `fn_extra`.
+    unsafe {
+        crate::call_site::call_site(
+            fcinfo,
+            query,
+            |query| Ok((query.to_owned(), parse_full_text(query)?)),
+            |parsed| evaluate_with(document, query, parsed),
+        )
+    }
+    .and_then(|matched| matched)
+    .unwrap_or_else(|error| invalid_search(error))
 }
 
 extension_sql!(

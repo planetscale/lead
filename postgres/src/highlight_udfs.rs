@@ -20,13 +20,14 @@ use crate::tinql::parse_tinql_to_query;
 use crate::udfs::TokenizeOptions;
 use pgrx::{FromDatum, Internal, IntoDatum, PgList, default, pg_extern, pg_guard, pg_sys};
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::ffi::{CStr, c_void};
 use tinql::runtime::Query;
 use tokenizer::CompiledTokenizerPipeline;
 
 const ANALYSIS_ARGS: usize = 8;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct AnalysisArgs<'a> {
     tokenizer: Option<&'a str>,
     case_folding: Option<&'a str>,
@@ -103,15 +104,76 @@ fn explicit_query(pipeline: &CompiledTokenizerPipeline, query: Option<&str>) -> 
 
 /// Combines the search texts that `highlight_support` bound. A NULL text
 /// matches no rows, so it marks nothing.
-fn bound_query(
-    pipeline: &CompiledTokenizerPipeline,
-    queries: Vec<Option<String>>,
-) -> Option<Query> {
+fn bound_query(pipeline: &CompiledTokenizerPipeline, queries: &[Option<String>]) -> Option<Query> {
     let texts = queries
-        .into_iter()
-        .map(|text| text.map(|text| crate::analysis::raw_query(&text).to_owned()))
+        .iter()
+        .map(|text| {
+            text.as_deref()
+                .map(|text| crate::analysis::raw_query(text).to_owned())
+        })
         .collect::<Option<Vec<_>>>()?;
     Some(crate::operator::parse_searches(&texts, pipeline))
+}
+
+/// Where a highlight call gets its query.
+#[derive(Clone, PartialEq)]
+enum QuerySource {
+    Explicit(Option<String>),
+    Bound(Vec<Option<String>>),
+}
+
+/// An owned copy of everything the compiled pipeline and query derive from.
+#[derive(Clone, PartialEq)]
+struct HighlightKey {
+    analysis: [Option<String>; 7],
+    max_token_bytes: Option<i32>,
+    source: QuerySource,
+}
+
+struct Compiled {
+    pipeline: CompiledTokenizerPipeline,
+    query: Option<Query>,
+}
+
+/// Runs `then` on the pipeline and query of a highlight call, which the call
+/// site compiles once and reuses while its arguments stay the same: a scan
+/// highlights every row with the same arguments, and lowering a wildcard or
+/// regex builds an automaton. Unset arguments give the default pipeline.
+///
+/// # Safety
+/// `fcinfo` is null or the live call of a function that calls this and
+/// keeps nothing else in its `fn_extra`.
+unsafe fn compiled_for<R>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    args: AnalysisArgs,
+    source: QuerySource,
+    then: impl FnOnce(&Compiled) -> R,
+) -> R {
+    let own = |text: Option<&str>| text.map(str::to_owned);
+    let key = HighlightKey {
+        analysis: [
+            own(args.tokenizer),
+            own(args.case_folding),
+            own(args.accent_folding),
+            own(args.long_tokens),
+            own(args.graphemes),
+            own(args.position_gaps),
+            own(args.stemmer),
+        ],
+        max_token_bytes: args.max_token_bytes,
+        source,
+    };
+    let build = |key: &HighlightKey| {
+        let pipeline = args.pipeline();
+        let query = match &key.source {
+            QuerySource::Explicit(text) => explicit_query(&pipeline, text.as_deref()),
+            QuerySource::Bound(texts) => bound_query(&pipeline, texts),
+        };
+        Ok::<_, Infallible>((key.clone(), Compiled { pipeline, query }))
+    };
+    // SAFETY: the caller's contract; the entry is a `(HighlightKey, Compiled)`.
+    let Ok(result) = unsafe { crate::call_site::call_site(fcinfo, &key, build, then) };
+    result
 }
 
 #[pg_extern(name = "highlight_v1_0_3", immutable, parallel_safe)]
@@ -120,15 +182,26 @@ fn highlight_v1_0_3(
     begin_tag: default!(&str, "'<b>'"),
     end_tag: default!(&str, "'</b>'"),
     query: default!(Option<&str>, "NULL"),
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = tokenizer::presets::default_pipeline();
-    Some(render_highlight(
-        pipeline,
-        text?,
-        begin_tag,
-        end_tag,
-        explicit_query(pipeline, query).as_ref(),
-    ))
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs::default(),
+            QuerySource::Explicit(query.map(str::to_owned)),
+            |compiled| {
+                Some(render_highlight(
+                    &compiled.pipeline,
+                    text?,
+                    begin_tag,
+                    end_tag,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
+    }
 }
 
 #[pg_extern(name = "highlight_ansi_v1_0_3", immutable, parallel_safe)]
@@ -136,14 +209,25 @@ fn highlight_ansi_v1_0_3(
     text: Option<&str>,
     wrap_to: default!(Option<i32>, "NULL"),
     query: default!(Option<&str>, "NULL"),
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = tokenizer::presets::default_pipeline();
-    Some(render_highlight_ansi(
-        pipeline,
-        text?,
-        wrap_to,
-        explicit_query(pipeline, query).as_ref(),
-    ))
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs::default(),
+            QuerySource::Explicit(query.map(str::to_owned)),
+            |compiled| {
+                Some(render_highlight_ansi(
+                    &compiled.pipeline,
+                    text?,
+                    wrap_to,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
+    }
 }
 
 #[pg_extern(name = "highlight", immutable, parallel_safe)]
@@ -161,25 +245,35 @@ fn highlight(
     graphemes: default!(Option<&str>, "NULL"),
     position_gaps: default!(Option<&str>, "NULL"),
     stemmer: default!(Option<&str>, "NULL"),
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs {
+                tokenizer,
+                case_folding,
+                accent_folding,
+                long_tokens,
+                max_token_bytes,
+                graphemes,
+                position_gaps,
+                stemmer,
+            },
+            QuerySource::Explicit(query.map(str::to_owned)),
+            |compiled| {
+                Some(render_highlight(
+                    &compiled.pipeline,
+                    text?,
+                    begin_tag,
+                    end_tag,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
     }
-    .pipeline();
-    Some(render_highlight(
-        &pipeline,
-        text?,
-        begin_tag,
-        end_tag,
-        explicit_query(&pipeline, query).as_ref(),
-    ))
 }
 
 #[pg_extern(name = "highlight_ansi", immutable, parallel_safe)]
@@ -196,24 +290,34 @@ fn highlight_ansi(
     graphemes: default!(Option<&str>, "NULL"),
     position_gaps: default!(Option<&str>, "NULL"),
     stemmer: default!(Option<&str>, "NULL"),
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs {
+                tokenizer,
+                case_folding,
+                accent_folding,
+                long_tokens,
+                max_token_bytes,
+                graphemes,
+                position_gaps,
+                stemmer,
+            },
+            QuerySource::Explicit(query.map(str::to_owned)),
+            |compiled| {
+                Some(render_highlight_ansi(
+                    &compiled.pipeline,
+                    text?,
+                    wrap_to,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
     }
-    .pipeline();
-    Some(render_highlight_ansi(
-        &pipeline,
-        text?,
-        wrap_to,
-        explicit_query(&pipeline, query).as_ref(),
-    ))
 }
 
 /// `highlight` with the search texts of the quals `highlight_support` bound.
@@ -235,25 +339,35 @@ fn highlight_bound(
     graphemes: Option<&str>,
     position_gaps: Option<&str>,
     stemmer: Option<&str>,
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs {
+                tokenizer,
+                case_folding,
+                accent_folding,
+                long_tokens,
+                max_token_bytes,
+                graphemes,
+                position_gaps,
+                stemmer,
+            },
+            QuerySource::Bound(queries),
+            |compiled| {
+                Some(render_highlight(
+                    &compiled.pipeline,
+                    text?,
+                    begin_tag,
+                    end_tag,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
     }
-    .pipeline();
-    Some(render_highlight(
-        &pipeline,
-        text?,
-        begin_tag,
-        end_tag,
-        bound_query(&pipeline, queries).as_ref(),
-    ))
 }
 
 /// `highlight_ansi` with the search texts of the quals `highlight_support`
@@ -275,24 +389,34 @@ fn highlight_ansi_bound(
     graphemes: Option<&str>,
     position_gaps: Option<&str>,
     stemmer: Option<&str>,
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
+    // SAFETY: Postgres passes the live call, and this function keeps nothing
+    // else in its `fn_extra`.
+    unsafe {
+        compiled_for(
+            fcinfo,
+            AnalysisArgs {
+                tokenizer,
+                case_folding,
+                accent_folding,
+                long_tokens,
+                max_token_bytes,
+                graphemes,
+                position_gaps,
+                stemmer,
+            },
+            QuerySource::Bound(queries),
+            |compiled| {
+                Some(render_highlight_ansi(
+                    &compiled.pipeline,
+                    text?,
+                    wrap_to,
+                    compiled.query.as_ref(),
+                ))
+            },
+        )
     }
-    .pipeline();
-    Some(render_highlight_ansi(
-        &pipeline,
-        text?,
-        wrap_to,
-        bound_query(&pipeline, queries).as_ref(),
-    ))
 }
 
 struct QueryContext {
@@ -756,7 +880,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                std::ptr::null_mut(),
             ),
             Some("<b>Hi</b> there".into())
         );
@@ -772,6 +897,7 @@ mod tests {
             None,
             None,
             None,
+            std::ptr::null_mut(),
         )
         .unwrap();
         assert!(ansi.contains("\x1b["));
