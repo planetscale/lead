@@ -147,4 +147,28 @@ mod tests {
         assert_eq!(prefix(".*"), None); // empty prefix
         assert_eq!(prefix("fo?o.*"), None);
     }
+
+    #[test]
+    fn pure_prefix_interprets_escapes() {
+        let prefix = |pattern: &str| CompiledRegex::new(pattern).unwrap().pure_prefix();
+
+        assert_eq!(prefix(r"\d.*"), None);
+        assert_eq!(prefix(r"\w.*"), None);
+        assert_eq!(prefix(r"foo\s.*"), None);
+        assert_eq!(prefix(r"\x41.*"), Some("A".into()));
+        assert_eq!(prefix(r"\x{263A}.*"), Some("\u{263A}".into()));
+        assert_eq!(prefix(r"\u263A.*"), Some("\u{263A}".into()));
+        assert_eq!(prefix(r"a\tb.*"), Some("a\tb".into()));
+    }
+
+    #[test]
+    fn pure_prefix_checks_flags_and_repetition() {
+        let prefix = |pattern: &str| CompiledRegex::new(pattern).unwrap().pure_prefix();
+
+        assert_eq!(prefix("(?i)foo.*"), None);
+        assert_eq!(prefix("foo.+"), None);
+        assert_eq!(prefix("foo.*?"), Some("foo".into()));
+        assert_eq!(prefix("(?s)foo.*"), Some("foo".into()));
+        assert_eq!(prefix("(?:foo).*"), Some("foo".into()));
+    }
 }
