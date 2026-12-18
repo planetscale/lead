@@ -18,7 +18,9 @@
 //!
 //! Postgres never asks a support function to simplify a `ScalarArrayOpExpr`,
 //! so `tin_text_support` cannot reach `body ==> ANY(ARRAY[...])`. This module
-//! covers it from `get_relation_info_hook`. The planner has already
+//! covers it from the planner's per-relation hook: `get_relation_info_hook`,
+//! or `build_simple_rel_hook` on Postgres 19, which removed the former and
+//! calls the latter at the same point. The planner has already
 //! preprocessed the query's expressions when it first opens a relation, and
 //! has not yet distributed the quals to relations, so the hook can still
 //! rewrite the array of every search in place. The hook runs for the first
@@ -31,7 +33,10 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{CStr, c_void};
 
+#[cfg(not(feature = "pg19"))]
 static mut PREVIOUS_HOOK: pg_sys::get_relation_info_hook_type = None;
+#[cfg(feature = "pg19")]
+static mut PREVIOUS_HOOK: pg_sys::build_simple_rel_hook_type = None;
 
 thread_local! {
     static PROCESSED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
@@ -49,11 +54,20 @@ impl Drop for ProcessedRoot {
 
 pub(crate) fn init() {
     unsafe {
-        PREVIOUS_HOOK = pg_sys::get_relation_info_hook;
-        pg_sys::get_relation_info_hook = Some(relation_info_hook);
+        #[cfg(not(feature = "pg19"))]
+        {
+            PREVIOUS_HOOK = pg_sys::get_relation_info_hook;
+            pg_sys::get_relation_info_hook = Some(relation_info_hook);
+        }
+        #[cfg(feature = "pg19")]
+        {
+            PREVIOUS_HOOK = pg_sys::build_simple_rel_hook;
+            pg_sys::build_simple_rel_hook = Some(relation_info_hook);
+        }
     }
 }
 
+#[cfg(not(feature = "pg19"))]
 #[pg_guard]
 unsafe extern "C-unwind" fn relation_info_hook(
     root: *mut pg_sys::PlannerInfo,
@@ -64,6 +78,21 @@ unsafe extern "C-unwind" fn relation_info_hook(
     unsafe {
         if let Some(previous) = PREVIOUS_HOOK {
             previous(root, relation_oid, inhparent, rel);
+        }
+        bind_arrays(root);
+    }
+}
+
+#[cfg(feature = "pg19")]
+#[pg_guard]
+unsafe extern "C-unwind" fn relation_info_hook(
+    root: *mut pg_sys::PlannerInfo,
+    rel: *mut pg_sys::RelOptInfo,
+    rte: *mut pg_sys::RangeTblEntry,
+) {
+    unsafe {
+        if let Some(previous) = PREVIOUS_HOOK {
+            previous(root, rel, rte);
         }
         bind_arrays(root);
     }

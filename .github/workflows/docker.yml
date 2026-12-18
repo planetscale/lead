@@ -33,7 +33,7 @@ jobs:
           - name: arm64
             runner: ubuntu-24.04-arm
             docker: arm64
-        postgres: [17, 18]
+        postgres: [17, 18, 19]
 
     env:
       CARGO_TERM_COLOR: always
@@ -118,7 +118,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        postgres: [17, 18]
+        postgres: [17, 18, 19]
 
     steps:
       - name: Check out source

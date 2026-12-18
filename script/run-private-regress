@@ -16,8 +16,8 @@ if [[ -z "${TIN_PRIVATE_REPO:-}" ]]; then
 fi
 
 case "$pg_version" in
-  pg17|pg18) ;;
-  *) echo "usage: $0 [pg17|pg18]" >&2; exit 2 ;;
+  pg17|pg18|pg19) ;;
+  *) echo "usage: $0 [pg17|pg18|pg19]" >&2; exit 2 ;;
 esac
 
 "$root_dir/script/materialize-private-regress"
