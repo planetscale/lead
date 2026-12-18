@@ -16,7 +16,7 @@ pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = []
 
 [dependencies]
-pgrx = "=0.19.1"
+pgrx = "=0.20.1"
 rustc-hash.workspace = true
 thiserror.workspace = true
 tokenizer = { path = "../tokenizer" }
@@ -24,5 +24,5 @@ tinql = { path = "../tinql" }
 boldi-vigna = { path = "../boldi-vigna" }
 
 [dev-dependencies]
-pgrx-tests = "=0.19.1"
+pgrx-tests = { version = "=0.20.1", features = ["client"] }
 postgres = "0.19"
