@@ -22,6 +22,7 @@ mod am;
 mod analysis;
 mod array_analysis;
 mod bm25;
+mod call_site;
 mod highlight;
 mod highlight_udfs;
 mod match_positions;
