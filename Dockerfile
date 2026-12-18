@@ -25,6 +25,7 @@ RUN apt-get update \
         curl \
         git \
         libclang-dev \
+        libicu-dev \
         libssl-dev \
         pkg-config \
         postgresql-server-dev-${PG_MAJOR} \
