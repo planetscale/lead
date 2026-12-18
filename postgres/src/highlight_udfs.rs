@@ -20,13 +20,15 @@ use crate::tinql::parse_tinql_to_query;
 use crate::udfs::TokenizeOptions;
 use pgrx::{FromDatum, Internal, IntoDatum, PgList, default, pg_extern, pg_guard, pg_sys};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
+use std::rc::Rc;
 use tinql::runtime::Query;
 use tokenizer::CompiledTokenizerPipeline;
 
 const ANALYSIS_ARGS: usize = 8;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct AnalysisArgs<'a> {
     tokenizer: Option<&'a str>,
     case_folding: Option<&'a str>,
@@ -103,15 +105,83 @@ fn explicit_query(pipeline: &CompiledTokenizerPipeline, query: Option<&str>) -> 
 
 /// Combines the search texts that `highlight_support` bound. A NULL text
 /// matches no rows, so it marks nothing.
-fn bound_query(
-    pipeline: &CompiledTokenizerPipeline,
-    queries: Vec<Option<String>>,
-) -> Option<Query> {
+fn bound_query(pipeline: &CompiledTokenizerPipeline, queries: &[Option<String>]) -> Option<Query> {
     let texts = queries
-        .into_iter()
-        .map(|text| text.map(|text| crate::analysis::raw_query(&text).to_owned()))
+        .iter()
+        .map(|text| {
+            text.as_deref()
+                .map(|text| crate::analysis::raw_query(text).to_owned())
+        })
         .collect::<Option<Vec<_>>>()?;
     Some(crate::operator::parse_searches(&texts, pipeline))
+}
+
+const HIGHLIGHT_CACHE_SIZE: usize = 16;
+
+/// Where a highlight call gets its query.
+#[derive(PartialEq)]
+enum QuerySource {
+    Explicit(Option<String>),
+    Bound(Vec<Option<String>>),
+}
+
+/// An owned copy of everything the compiled pipeline and query derive from.
+#[derive(PartialEq)]
+struct HighlightKey {
+    analysis: [Option<String>; 7],
+    max_token_bytes: Option<i32>,
+    source: QuerySource,
+}
+
+struct Compiled {
+    pipeline: CompiledTokenizerPipeline,
+    query: Option<Query>,
+}
+
+thread_local! {
+    static COMPILED: RefCell<Vec<(HighlightKey, Rc<Compiled>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compiles the pipeline and parses the query of a highlight call, reusing
+/// earlier results: a scan highlights every row with the same arguments, and
+/// lowering a wildcard or regex builds an automaton. Unset arguments give the
+/// default pipeline. Errors are not cached.
+fn compiled_for(args: AnalysisArgs, source: QuerySource) -> Rc<Compiled> {
+    let own = |text: Option<&str>| text.map(str::to_owned);
+    let key = HighlightKey {
+        analysis: [
+            own(args.tokenizer),
+            own(args.case_folding),
+            own(args.accent_folding),
+            own(args.long_tokens),
+            own(args.graphemes),
+            own(args.position_gaps),
+            own(args.stemmer),
+        ],
+        max_token_bytes: args.max_token_bytes,
+        source,
+    };
+    if let Some(compiled) = COMPILED.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|(cached, _)| *cached == key)
+            .map(|(_, compiled)| Rc::clone(compiled))
+    }) {
+        return compiled;
+    }
+    let pipeline = args.pipeline();
+    let query = match &key.source {
+        QuerySource::Explicit(text) => explicit_query(&pipeline, text.as_deref()),
+        QuerySource::Bound(texts) => bound_query(&pipeline, texts),
+    };
+    let compiled = Rc::new(Compiled { pipeline, query });
+    COMPILED.with_borrow_mut(|cache| {
+        if cache.len() >= HIGHLIGHT_CACHE_SIZE {
+            cache.remove(0);
+        }
+        cache.push((key, Rc::clone(&compiled)));
+    });
+    compiled
 }
 
 #[pg_extern(name = "highlight_v1_0_3", immutable, parallel_safe)]
@@ -121,13 +191,16 @@ fn highlight_v1_0_3(
     end_tag: default!(&str, "'</b>'"),
     query: default!(Option<&str>, "NULL"),
 ) -> Option<String> {
-    let pipeline = tokenizer::presets::default_pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs::default(),
+        QuerySource::Explicit(query.map(str::to_owned)),
+    );
     Some(render_highlight(
-        pipeline,
+        &compiled.pipeline,
         text?,
         begin_tag,
         end_tag,
-        explicit_query(pipeline, query).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
@@ -137,12 +210,15 @@ fn highlight_ansi_v1_0_3(
     wrap_to: default!(Option<i32>, "NULL"),
     query: default!(Option<&str>, "NULL"),
 ) -> Option<String> {
-    let pipeline = tokenizer::presets::default_pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs::default(),
+        QuerySource::Explicit(query.map(str::to_owned)),
+    );
     Some(render_highlight_ansi(
-        pipeline,
+        &compiled.pipeline,
         text?,
         wrap_to,
-        explicit_query(pipeline, query).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
@@ -162,23 +238,25 @@ fn highlight(
     position_gaps: default!(Option<&str>, "NULL"),
     stemmer: default!(Option<&str>, "NULL"),
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
-    }
-    .pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs {
+            tokenizer,
+            case_folding,
+            accent_folding,
+            long_tokens,
+            max_token_bytes,
+            graphemes,
+            position_gaps,
+            stemmer,
+        },
+        QuerySource::Explicit(query.map(str::to_owned)),
+    );
     Some(render_highlight(
-        &pipeline,
+        &compiled.pipeline,
         text?,
         begin_tag,
         end_tag,
-        explicit_query(&pipeline, query).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
@@ -197,22 +275,24 @@ fn highlight_ansi(
     position_gaps: default!(Option<&str>, "NULL"),
     stemmer: default!(Option<&str>, "NULL"),
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
-    }
-    .pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs {
+            tokenizer,
+            case_folding,
+            accent_folding,
+            long_tokens,
+            max_token_bytes,
+            graphemes,
+            position_gaps,
+            stemmer,
+        },
+        QuerySource::Explicit(query.map(str::to_owned)),
+    );
     Some(render_highlight_ansi(
-        &pipeline,
+        &compiled.pipeline,
         text?,
         wrap_to,
-        explicit_query(&pipeline, query).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
@@ -236,23 +316,25 @@ fn highlight_bound(
     position_gaps: Option<&str>,
     stemmer: Option<&str>,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
-    }
-    .pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs {
+            tokenizer,
+            case_folding,
+            accent_folding,
+            long_tokens,
+            max_token_bytes,
+            graphemes,
+            position_gaps,
+            stemmer,
+        },
+        QuerySource::Bound(queries),
+    );
     Some(render_highlight(
-        &pipeline,
+        &compiled.pipeline,
         text?,
         begin_tag,
         end_tag,
-        bound_query(&pipeline, queries).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
@@ -276,22 +358,24 @@ fn highlight_ansi_bound(
     position_gaps: Option<&str>,
     stemmer: Option<&str>,
 ) -> Option<String> {
-    let pipeline = AnalysisArgs {
-        tokenizer,
-        case_folding,
-        accent_folding,
-        long_tokens,
-        max_token_bytes,
-        graphemes,
-        position_gaps,
-        stemmer,
-    }
-    .pipeline();
+    let compiled = compiled_for(
+        AnalysisArgs {
+            tokenizer,
+            case_folding,
+            accent_folding,
+            long_tokens,
+            max_token_bytes,
+            graphemes,
+            position_gaps,
+            stemmer,
+        },
+        QuerySource::Bound(queries),
+    );
     Some(render_highlight_ansi(
-        &pipeline,
+        &compiled.pipeline,
         text?,
         wrap_to,
-        bound_query(&pipeline, queries).as_ref(),
+        compiled.query.as_ref(),
     ))
 }
 
